@@ -1,0 +1,32 @@
+{
+  "name": "aktu-quiz-app",
+  "version": "1.0.0",
+  "description": "AKTU B.Tech 1st Year CSE Full-Stack Online Quiz Application",
+  "type": "module",
+  "main": "server/server.js",
+  "scripts": {
+    "server": "node --no-warnings server/server.js",
+    "server:watch": "node --watch --no-warnings server/server.js",
+    "dev": "vite",
+    "build": "vite build",
+    "start": "node --no-warnings server/server.js",
+    "test": "node --no-warnings server/verify.test.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "cors": "^2.8.6",
+    "express": "^5.3.0",
+    "lucide-react": "^1.91.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "recharts": "^3.11.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@vitejs/plugin-react": "^6.3.1",
+    "tailwindcss": "^4.3.5",
+    "vite": "^8.4.2"
+  }
+}
