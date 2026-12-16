@@ -3,6 +3,8 @@
 A full-stack, responsive online quiz and assessment web application built around the **AKTU (Dr. A.P.J. Abdul Kalam Technical University) B.Tech 1st Year CSE Syllabus**.
 
 ---
+## *link*
+| https://aktu-quiz-app.onrender.com/ |
 
 ## 1. Tech Stack
 
