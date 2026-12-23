@@ -19,6 +19,8 @@ export default function QuizConfigModal({
   isOpen,
   target,
   totalQuestionBank,
+  defaultQuizMode = 'practice',
+  defaultTimerSeconds = 60,
   onClose,
   onStart
 }) {
@@ -26,19 +28,19 @@ export default function QuizConfigModal({
   const isSpecialPool = target?.id === 'mistakes' || target?.id === 'bookmarks';
   const [difficulty, setDifficulty] = useState('All');
   const [questionCount, setQuestionCount] = useState(isMock ? 30 : 10);
-  const [quizMode, setQuizMode] = useState('practice'); // 'practice' | 'exam'
+  const [quizMode, setQuizMode] = useState(defaultQuizMode); // 'practice' | 'exam'
 
   useEffect(() => {
     if (isOpen) {
       setDifficulty('All');
-      setQuizMode(target?.id === 'mock' ? 'exam' : 'practice');
+      setQuizMode(target?.id === 'mock' ? 'exam' : defaultQuizMode || 'practice');
       if (target?.id === 'mistakes' || target?.id === 'bookmarks') {
         setQuestionCount(target.questionCounts?.total || 10);
       } else {
         setQuestionCount(target?.id === 'mock' ? 30 : 10);
       }
     }
-  }, [isOpen, target]);
+  }, [isOpen, target, defaultQuizMode]);
 
   if (!isOpen || !target) return null;
 
@@ -216,7 +218,9 @@ export default function QuizConfigModal({
                       >
                         <div className="text-lg font-bold">{cnt}</div>
                         <div className="text-xs text-slate-500">
-                          {quizMode === 'exam' ? `${cnt}m timer` : 'Untimed'}
+                          {quizMode === 'exam'
+                            ? `${Math.max(1, Math.round((cnt * defaultTimerSeconds) / 60))}m timer`
+                            : 'Untimed'}
                         </div>
                       </button>
                     );
@@ -233,7 +237,7 @@ export default function QuizConfigModal({
               <p>
                 <strong>Format:</strong> Mix of Single Correct, Multiple Correct, True/False, and Numerical questions.
                 {quizMode === 'exam'
-                  ? ` Total exam time: ${effectiveCount} min (60s/question).`
+                  ? ` Total exam time: ${Math.round((effectiveCount * defaultTimerSeconds) / 60)} min (${defaultTimerSeconds}s/question).`
                   : ' Take your time with instant feedback & formulas.'}
               </p>
               {!isMock && !isSpecialPool && difficulty !== 'All' && availableCount < questionCount ? (
