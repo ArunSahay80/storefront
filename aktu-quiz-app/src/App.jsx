@@ -11,7 +11,14 @@ import {
   Award,
   BookOpen,
   Loader2,
-  AlertCircle
+  AlertCircle,
+  Flame,
+  RotateCcw,
+  Bookmark,
+  Sigma,
+  PenTool,
+  Swords,
+  CheckSquare
 } from 'lucide-react';
 import QuizCard from './components/QuizCard.jsx';
 import QuizConfigModal from './components/QuizConfigModal.jsx';
@@ -20,8 +27,22 @@ import QuestionRenderer from './components/QuestionRenderer.jsx';
 import ResultsScreen from './components/ResultsScreen.jsx';
 import AnalyticsDashboard from './components/AnalyticsDashboard.jsx';
 import ConfirmModal from './components/ConfirmModal.jsx';
+import QuizToolsDrawer from './components/QuizToolsDrawer.jsx';
+import {
+  EMPTY_PROGRESS,
+  loadLocalProgress,
+  saveLocalProgress,
+  applyOutcomeLocally,
+  toggleBookmarkLocally,
+  bumpStreakLocally
+} from './utils/progressStorage.js';
 
-const QUESTION_TIME_LIMIT = 60;
+const SECONDS_PER_QUESTION = 60;
+
+function hasAnswerValue(val) {
+  if (Array.isArray(val)) return val.length > 0;
+  return (val ?? '').toString().trim().length > 0;
+}
 
 export default function App() {
   const [view, setView] = useState('dashboard'); // 'dashboard' | 'quiz' | 'results' | 'analytics'
@@ -30,6 +51,7 @@ export default function App() {
   const [summary, setSummary] = useState({ totalAttempts: 0, averageScore: 0, bestScore: 0 });
   const [analytics, setAnalytics] = useState(null);
   const [attempts, setAttempts] = useState([]);
+  const [progress, setProgress] = useState(() => loadLocalProgress());
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -39,13 +61,25 @@ export default function App() {
   // Active quiz state
   const [quizSession, setQuizSession] = useState(null);
   const [currentIndex, setCurrentIndex] = useState(0);
-  const [userAnswer, setUserAnswer] = useState('');
+  const [userAnswer, setUserAnswer] = useState(''); // Practice mode current question answer
+  const [examAnswers, setExamAnswers] = useState({}); // Exam mode map: { [questionId]: answer }
   const [feedback, setFeedback] = useState(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [secondsRemaining, setSecondsRemaining] = useState(QUESTION_TIME_LIMIT);
+  const [secondsRemaining, setSecondsRemaining] = useState(SECONDS_PER_QUESTION);
+  const [examTotalSeconds, setExamTotalSeconds] = useState(SECONDS_PER_QUESTION);
   const [collectedAnswers, setCollectedAnswers] = useState([]);
   const quizStartTimeRef = useRef(Date.now());
   const submittingRef = useRef(false);
+
+  // Collapsible Formula & Scratchpad Drawer state
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerTab, setDrawerTab] = useState('formulas');
+  const [scratchNotes, setScratchNotes] = useState('');
+  const canvasDataRef = useRef(null);
+
+  // Challenge link state
+  const [incomingChallenge, setIncomingChallenge] = useState(null);
+  const [activeChallengeMeta, setActiveChallengeMeta] = useState(null);
 
   // Results & Navigation guard state
   const [activeResult, setActiveResult] = useState(null);
@@ -71,8 +105,15 @@ export default function App() {
       setSummary(subjData.summary || { totalAttempts: 0, averageScore: 0, bestScore: 0 });
       setAnalytics(analyticsData);
       setAttempts(attemptsData.attempts || []);
+
+      if (subjData.progress) {
+        setProgress(subjData.progress);
+        saveLocalProgress(subjData.progress);
+      }
     } catch (err) {
       setErrorMsg(err.message || 'Failed to load data from server.');
+      // Keep localStorage progress intact as guest fallback
+      setProgress(loadLocalProgress());
     } finally {
       setLoading(false);
     }
@@ -81,6 +122,71 @@ export default function App() {
   useEffect(() => {
     loadDashboardData();
   }, [loadDashboardData]);
+
+  // Detect 1v1 Challenge URL query parameters on mount
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const isChallenge = params.get('challenge') === 'true' || Boolean(params.get('cid'));
+    if (!isChallenge) return;
+
+    const cid = params.get('cid');
+    const qIdsParam = params.get('qIds') || '';
+    const subject = params.get('subject') || 'mock';
+    const challengerScore = Number.parseFloat(params.get('challengerScore') || '0');
+    const challengerName = params.get('challengerName') || 'A Friend';
+    const total = Number.parseInt(params.get('total') || '0', 10);
+    const mode = params.get('mode') === 'practice' ? 'practice' : 'exam';
+
+    let cancelled = false;
+    (async () => {
+      try {
+        if (cid) {
+          const res = await fetch(`/api/challenges/${encodeURIComponent(cid)}`);
+          if (res.ok) {
+            const data = await res.json();
+            if (!cancelled && data.questions?.length) {
+              setIncomingChallenge({
+                meta: data.challenge,
+                questions: data.questions
+              });
+              return;
+            }
+          }
+        }
+
+        if (qIdsParam) {
+          const query = new URLSearchParams({
+            subjectId: subject,
+            ids: qIdsParam,
+            deterministic: 'true'
+          });
+          const res = await fetch(`/api/questions?${query.toString()}`);
+          const data = await res.json();
+          if (!cancelled && res.ok && data.questions?.length) {
+            setIncomingChallenge({
+              meta: {
+                id: cid || null,
+                subjectId: data.subjectId,
+                subjectName: data.subjectName,
+                difficulty: data.difficulty || 'All',
+                quizMode: mode,
+                challengerName,
+                challengerScore: Number.isFinite(challengerScore) ? challengerScore : 0,
+                totalQuestions: total || data.questions.length
+              },
+              questions: data.questions
+            });
+          }
+        }
+      } catch {
+        // Ignore if challenge link cannot be fetched
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Prevent accidental page refresh or tab close during active quiz
   useEffect(() => {
@@ -94,37 +200,113 @@ export default function App() {
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
   }, [view]);
 
-  const startQuiz = async ({ target, difficulty, count }) => {
+  const resetScratchpad = () => {
+    canvasDataRef.current = null;
+    setScratchNotes('');
+  };
+
+  const launchChallenge = () => {
+    if (!incomingChallenge?.questions?.length) return;
+    const { meta, questions } = incomingChallenge;
+    const totalSec = questions.length * SECONDS_PER_QUESTION;
+
+    resetScratchpad();
+    setDrawerOpen(false);
+    setActiveChallengeMeta(meta);
+    setQuizSession({
+      target: { id: meta.subjectId, name: meta.subjectName },
+      subjectId: meta.subjectId,
+      subjectName: meta.subjectName,
+      mode: 'challenge',
+      quizMode: meta.quizMode === 'practice' ? 'practice' : 'exam',
+      difficulty: meta.difficulty || 'All',
+      questions
+    });
+    setCurrentIndex(0);
+    setUserAnswer('');
+    setExamAnswers({});
+    setFeedback(null);
+    setCollectedAnswers([]);
+    setSecondsRemaining(totalSec);
+    setExamTotalSeconds(totalSec);
+    quizStartTimeRef.current = Date.now();
+    submittingRef.current = false;
+    setIncomingChallenge(null);
+    window.history.replaceState({}, '', window.location.pathname);
+    setView('quiz');
+  };
+
+  const dismissChallenge = () => {
+    setIncomingChallenge(null);
+    window.history.replaceState({}, '', window.location.pathname);
+  };
+
+  const startQuiz = async ({ target, difficulty, count, quizMode = 'practice' }) => {
     try {
       setErrorMsg('');
       setConfigTarget(null);
       setLoading(true);
 
-      const params = new URLSearchParams({
-        subjectId: target.id,
-        difficulty,
-        count: String(count)
-      });
-      const res = await fetch(`/api/questions?${params.toString()}`);
-      const data = await res.json();
-
-      if (!res.ok || !data.questions?.length) {
-        throw new Error(data.error || 'No questions matched the selected configuration.');
+      let data;
+      try {
+        const params = new URLSearchParams({
+          subjectId: target.id,
+          difficulty,
+          count: String(count)
+        });
+        const res = await fetch(`/api/questions?${params.toString()}`);
+        data = await res.json();
+        if (!res.ok || !data.questions?.length) {
+          throw new Error(data.error || 'No questions matched the selected configuration.');
+        }
+      } catch (err) {
+        // Fallback for guest mistake/bookmark ID lists stored only in localStorage
+        if (target.id === 'mistakes' && progress.mistakeBankIds?.length) {
+          const fallbackRes = await fetch(
+            `/api/questions?subjectId=mistakes&ids=${encodeURIComponent(progress.mistakeBankIds.join(','))}`
+          );
+          const fallbackData = await fallbackRes.json();
+          if (fallbackRes.ok && fallbackData.questions?.length) {
+            data = fallbackData;
+          } else {
+            throw err;
+          }
+        } else if (target.id === 'bookmarks' && progress.bookmarkedIds?.length) {
+          const fallbackRes = await fetch(
+            `/api/questions?subjectId=bookmarks&ids=${encodeURIComponent(progress.bookmarkedIds.join(','))}`
+          );
+          const fallbackData = await fallbackRes.json();
+          if (fallbackRes.ok && fallbackData.questions?.length) {
+            data = fallbackData;
+          } else {
+            throw err;
+          }
+        } else {
+          throw err;
+        }
       }
 
+      const totalSec = data.questions.length * SECONDS_PER_QUESTION;
+
+      resetScratchpad();
+      setDrawerOpen(false);
+      setActiveChallengeMeta(null);
       setQuizSession({
         target,
         subjectId: data.subjectId,
         subjectName: data.subjectName,
         mode: data.mode,
+        quizMode,
         difficulty: data.difficulty,
         questions: data.questions
       });
       setCurrentIndex(0);
       setUserAnswer('');
+      setExamAnswers({});
       setFeedback(null);
       setCollectedAnswers([]);
-      setSecondsRemaining(QUESTION_TIME_LIMIT);
+      setSecondsRemaining(totalSec);
+      setExamTotalSeconds(totalSec);
       quizStartTimeRef.current = Date.now();
       submittingRef.current = false;
       setView('quiz');
@@ -136,59 +318,201 @@ export default function App() {
   };
 
   const currentQuestion = quizSession?.questions?.[currentIndex] || null;
+  const activeQuizMode = quizSession?.quizMode || 'practice';
 
-  const submitCurrentAnswer = useCallback(
-    async (timedOut = false) => {
-      if (!currentQuestion || feedback || submittingRef.current) return;
-
-      submittingRef.current = true;
-      setIsSubmitting(true);
-      const answerToSend = userAnswer;
-
+  const handleToggleBookmark = useCallback(
+    async (questionId) => {
+      // Optimistic localStorage + UI update
+      setProgress((prev) => toggleBookmarkLocally(prev, questionId));
       try {
-        const res = await fetch('/api/evaluate', {
+        const res = await fetch('/api/progress/bookmarks/toggle', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            questionId: currentQuestion.id,
-            userAnswer: answerToSend
-          })
+          body: JSON.stringify({ questionId })
         });
-        const evalData = await res.json();
-        if (!res.ok) throw new Error(evalData.error || 'Evaluation failed');
-
-        const resultFeedback = {
-          ...evalData,
-          timedOut
-        };
-        setFeedback(resultFeedback);
-        setCollectedAnswers((prev) => [
-          ...prev,
-          {
-            questionId: currentQuestion.id,
-            subjectId: currentQuestion.subjectId,
-            subjectShortName: currentQuestion.subjectShortName,
-            topic: currentQuestion.topic,
-            type: currentQuestion.type,
-            difficulty: currentQuestion.difficulty,
-            question: currentQuestion.question,
-            userAnswer: Array.isArray(answerToSend)
-              ? answerToSend
-              : (answerToSend ?? '').toString().trim(),
-            correctAnswer: evalData.correctAnswer,
-            explanation: evalData.explanation,
-            isCorrect: evalData.isCorrect,
-            timedOut
+        if (res.ok) {
+          const data = await res.json();
+          if (data.progress) {
+            setProgress(data.progress);
+            saveLocalProgress(data.progress);
           }
-        ]);
+        }
+      } catch {
+        // Offline/guest mode keeps localStorage state
+      }
+    },
+    []
+  );
+
+  // Practice mode single-question evaluation
+  const submitCurrentAnswer = useCallback(async () => {
+    if (!currentQuestion || feedback || submittingRef.current) return;
+
+    submittingRef.current = true;
+    setIsSubmitting(true);
+    const answerToSend = userAnswer;
+
+    try {
+      const res = await fetch('/api/evaluate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          questionId: currentQuestion.id,
+          userAnswer: answerToSend
+        })
+      });
+      const evalData = await res.json();
+      if (!res.ok) throw new Error(evalData.error || 'Evaluation failed');
+
+      setFeedback(evalData);
+      if (evalData.progress) {
+        setProgress(evalData.progress);
+        saveLocalProgress(evalData.progress);
+      } else {
+        setProgress((prev) =>
+          applyOutcomeLocally(prev, currentQuestion.id, currentQuestion.subjectId, evalData.isCorrect)
+        );
+      }
+
+      setCollectedAnswers((prev) => [
+        ...prev,
+        {
+          questionId: currentQuestion.id,
+          subjectId: currentQuestion.subjectId,
+          subjectShortName: currentQuestion.subjectShortName,
+          topic: currentQuestion.topic,
+          type: currentQuestion.type,
+          difficulty: currentQuestion.difficulty,
+          question: currentQuestion.question,
+          badges: currentQuestion.badges || [],
+          userAnswer: Array.isArray(answerToSend)
+            ? answerToSend
+            : (answerToSend ?? '').toString().trim(),
+          correctAnswer: evalData.correctAnswer,
+          explanation: evalData.explanation,
+          keyFormula: evalData.keyFormula || null,
+          isCorrect: evalData.isCorrect,
+          timedOut: false
+        }
+      ]);
+    } catch (err) {
+      setErrorMsg(err.message || 'Could not evaluate answer.');
+    } finally {
+      setIsSubmitting(false);
+      submittingRef.current = false;
+    }
+  }, [currentQuestion, feedback, userAnswer]);
+
+  const finishQuiz = useCallback(
+    async (finalAnswers, quizModeUsed = activeQuizMode) => {
+      const totalQuestions = finalAnswers.length;
+      const correctCount = finalAnswers.filter((a) => a.isCorrect).length;
+      const scorePercent =
+        totalQuestions > 0
+          ? Math.round((correctCount / totalQuestions) * 1000) / 10
+          : 0;
+      const timeTakenSeconds = Math.max(
+        1,
+        Math.round((Date.now() - quizStartTimeRef.current) / 1000)
+      );
+
+      const typeBreakdown = {
+        mcq: { total: 0, correct: 0 },
+        msq: { total: 0, correct: 0 },
+        true_false: { total: 0, correct: 0 },
+        numerical: { total: 0, correct: 0 }
+      };
+
+      for (const ans of finalAnswers) {
+        if (!typeBreakdown[ans.type]) {
+          typeBreakdown[ans.type] = { total: 0, correct: 0 };
+        }
+        typeBreakdown[ans.type].total += 1;
+        if (ans.isCorrect) {
+          typeBreakdown[ans.type].correct += 1;
+        }
+      }
+
+      const payload = {
+        subjectId: quizSession.subjectId,
+        subjectName: quizSession.subjectName,
+        mode: quizSession.mode,
+        quizMode: quizModeUsed,
+        difficulty: quizSession.difficulty,
+        totalQuestions,
+        correctCount,
+        scorePercent,
+        timeTakenSeconds,
+        typeBreakdown,
+        answers: finalAnswers
+      };
+
+      try {
+        const res = await fetch('/api/attempts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const saved = await res.json();
+        setActiveResult(saved.attempt || payload);
+        if (saved.progress) {
+          setProgress(saved.progress);
+          saveLocalProgress(saved.progress);
+        } else {
+          setProgress((prev) => bumpStreakLocally(prev));
+        }
+        await loadDashboardData();
+      } catch {
+        setProgress((prev) => bumpStreakLocally(prev));
+        setActiveResult(payload);
+      }
+
+      setDrawerOpen(false);
+      setQuizSession(null);
+      setView('results');
+    },
+    [activeQuizMode, loadDashboardData, quizSession]
+  );
+
+  // Exam mode batch evaluation on submission / timer expiry
+  const submitExam = useCallback(
+    async (timedOut = false) => {
+      if (!quizSession || submittingRef.current) return;
+      submittingRef.current = true;
+      setIsSubmitting(true);
+
+      try {
+        const items = quizSession.questions.map((q) => {
+          const ans = examAnswers[q.id];
+          return {
+            questionId: q.id,
+            userAnswer: ans ?? '',
+            timedOut: timedOut && !hasAnswerValue(ans)
+          };
+        });
+
+        const res = await fetch('/api/evaluate/batch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ items })
+        });
+        const evalBatch = await res.json();
+        if (!res.ok) throw new Error(evalBatch.error || 'Failed to grade exam.');
+
+        if (evalBatch.progress) {
+          setProgress(evalBatch.progress);
+          saveLocalProgress(evalBatch.progress);
+        }
+
+        await finishQuiz(evalBatch.answers || [], 'exam');
       } catch (err) {
-        setErrorMsg(err.message || 'Could not evaluate answer.');
+        setErrorMsg(err.message || 'Could not submit exam.');
       } finally {
         setIsSubmitting(false);
         submittingRef.current = false;
       }
     },
-    [currentQuestion, feedback, userAnswer]
+    [examAnswers, finishQuiz, quizSession]
   );
 
   const handleTimerTick = useCallback(() => {
@@ -196,78 +520,37 @@ export default function App() {
   }, []);
 
   const handleTimerExpire = useCallback(() => {
-    submitCurrentAnswer(true);
-  }, [submitCurrentAnswer]);
-
-  const finishQuiz = async (finalAnswers) => {
-    const totalQuestions = finalAnswers.length;
-    const correctCount = finalAnswers.filter((a) => a.isCorrect).length;
-    const scorePercent =
-      totalQuestions > 0
-        ? Math.round((correctCount / totalQuestions) * 1000) / 10
-        : 0;
-    const timeTakenSeconds = Math.max(
-      1,
-      Math.round((Date.now() - quizStartTimeRef.current) / 1000)
-    );
-
-    const typeBreakdown = {
-      mcq: { total: 0, correct: 0 },
-      msq: { total: 0, correct: 0 },
-      true_false: { total: 0, correct: 0 },
-      numerical: { total: 0, correct: 0 }
-    };
-
-    for (const ans of finalAnswers) {
-      if (!typeBreakdown[ans.type]) {
-        typeBreakdown[ans.type] = { total: 0, correct: 0 };
-      }
-      typeBreakdown[ans.type].total += 1;
-      if (ans.isCorrect) {
-        typeBreakdown[ans.type].correct += 1;
-      }
+    if (activeQuizMode === 'exam') {
+      submitExam(true);
     }
-
-    const payload = {
-      subjectId: quizSession.subjectId,
-      subjectName: quizSession.subjectName,
-      mode: quizSession.mode,
-      difficulty: quizSession.difficulty,
-      totalQuestions,
-      correctCount,
-      scorePercent,
-      timeTakenSeconds,
-      typeBreakdown,
-      answers: finalAnswers
-    };
-
-    try {
-      const res = await fetch('/api/attempts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      const saved = await res.json();
-      setActiveResult(saved.attempt || payload);
-      await loadDashboardData();
-    } catch {
-      setActiveResult(payload);
-    }
-
-    setQuizSession(null);
-    setView('results');
-  };
+  }, [activeQuizMode, submitExam]);
 
   const handleNextQuestion = () => {
     if (!quizSession) return;
 
     if (currentIndex + 1 < quizSession.questions.length) {
       setCurrentIndex((prev) => prev + 1);
-      setUserAnswer('');
-      setFeedback(null);
-      setSecondsRemaining(QUESTION_TIME_LIMIT);
+      if (activeQuizMode === 'practice') {
+        setUserAnswer('');
+        setFeedback(null);
+      }
+    } else if (activeQuizMode === 'practice') {
+      finishQuiz(collectedAnswers, 'practice');
+    }
+  };
+
+  const handlePrevQuestion = () => {
+    if (currentIndex > 0) {
+      setCurrentIndex((prev) => prev - 1);
+    }
+  };
+
+  const handleChangeAnswer = (val) => {
+    if (!currentQuestion) return;
+    if (activeQuizMode === 'exam') {
+      setExamAnswers((prev) => ({ ...prev, [currentQuestion.id]: val }));
     } else {
-      finishQuiz(collectedAnswers);
+      setUserAnswer(val);
     }
   };
 
@@ -281,6 +564,7 @@ export default function App() {
   };
 
   const handleInspectAttempt = (attempt) => {
+    setActiveChallengeMeta(null);
     setActiveResult(attempt);
     setView('results');
   };
@@ -296,6 +580,8 @@ export default function App() {
   const confirmLeaveQuiz = () => {
     const dest = pendingNavView || 'dashboard';
     setPendingNavView(null);
+    setDrawerOpen(false);
+    setActiveChallengeMeta(null);
     setQuizSession(null);
     setFeedback(null);
     setCollectedAnswers([]);
@@ -304,6 +590,7 @@ export default function App() {
 
   const handleRetakeFromResults = () => {
     if (!activeResult) return;
+    setActiveChallengeMeta(null);
     if (activeResult.subjectId === 'mock') {
       setConfigTarget({
         id: 'mock',
@@ -311,6 +598,17 @@ export default function App() {
         code: 'FULL MOCK',
         questionCounts: { total: totalQuestionBank }
       });
+    } else if (activeResult.subjectId === 'mistakes') {
+      if (mistakeCount === 0) {
+        setView('dashboard');
+      } else {
+        setConfigTarget({
+          id: 'mistakes',
+          name: 'Mistake Bank Retry',
+          code: 'SMART REVIEW',
+          questionCounts: { total: mistakeCount }
+        });
+      }
     } else {
       const found = subjects.find((s) => s.id === activeResult.subjectId);
       if (found) setConfigTarget(found);
@@ -318,9 +616,31 @@ export default function App() {
     }
   };
 
-  const progressPercent = quizSession
-    ? Math.round(((currentIndex + (feedback ? 1 : 0)) / quizSession.questions.length) * 100)
+  const mistakeCount = progress?.mistakeBankIds?.length || 0;
+  const bookmarkCount = progress?.bookmarkedIds?.length || 0;
+  const streakCurrent = progress?.streak?.current ?? EMPTY_PROGRESS.streak.current;
+  const streakLongest = progress?.streak?.longest ?? 0;
+
+  const examAnsweredCount = quizSession
+    ? quizSession.questions.filter((q) => hasAnswerValue(examAnswers[q.id])).length
     : 0;
+
+  const progressPercent = quizSession
+    ? activeQuizMode === 'exam'
+      ? Math.round((examAnsweredCount / quizSession.questions.length) * 100)
+      : Math.round(((currentIndex + (feedback ? 1 : 0)) / quizSession.questions.length) * 100)
+    : 0;
+
+  const displayedAnswer = currentQuestion
+    ? activeQuizMode === 'exam'
+      ? examAnswers[currentQuestion.id] ?? ''
+      : userAnswer
+    : '';
+
+  const openDrawerTab = (tab) => {
+    setDrawerTab(tab);
+    setDrawerOpen(true);
+  };
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
@@ -402,10 +722,58 @@ export default function App() {
             {/* DASHBOARD VIEW */}
             {view === 'dashboard' && (
               <div className="space-y-8">
+                {/* Incoming 1v1 Challenge Card */}
+                {incomingChallenge && (
+                  <div className="rounded-2xl border-2 border-amber-300 bg-gradient-to-r from-amber-50 via-white to-indigo-50 p-5 sm:p-6 shadow-md">
+                    <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+                      <div className="flex items-start gap-4">
+                        <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-amber-400 text-slate-950 shadow-xs">
+                          <Swords className="h-6 w-6" />
+                        </div>
+                        <div>
+                          <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-100 border border-amber-300 px-2.5 py-0.5 text-xs font-bold text-amber-900">
+                            Incoming 1v1 Challenge
+                          </span>
+                          <h2 className="mt-1.5 text-lg sm:text-xl font-extrabold text-slate-900">
+                            {incomingChallenge.meta.challengerName} scored{' '}
+                            <span className="text-indigo-700">
+                              {incomingChallenge.meta.challengerScore}%
+                            </span>{' '}
+                            — Can you beat it?
+                          </h2>
+                          <p className="mt-1 text-sm text-slate-600">
+                            {incomingChallenge.meta.subjectName} • Exact same{' '}
+                            {incomingChallenge.questions.length} questions •{' '}
+                            {incomingChallenge.meta.quizMode === 'exam' ? 'Exam Mode' : 'Practice Mode'}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={dismissChallenge}
+                          className="rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-semibold text-slate-600 hover:bg-slate-100 cursor-pointer"
+                        >
+                          Dismiss
+                        </button>
+                        <button
+                          type="button"
+                          onClick={launchChallenge}
+                          className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-bold text-white shadow-sm hover:bg-indigo-700 cursor-pointer"
+                        >
+                          Accept Challenge
+                          <ArrowRight className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 {/* Top Summary Strip */}
                 <div className="rounded-3xl bg-gradient-to-r from-slate-900 via-indigo-950 to-indigo-900 p-6 sm:p-8 text-white shadow-lg">
                   <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-6">
-                    <div className="max-w-2xl">
+                    <div className="max-w-xl">
                       <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-500/20 border border-indigo-400/30 px-3 py-1 text-xs font-semibold text-indigo-200">
                         AKTU NEP-2020 Aligned Syllabus
                       </span>
@@ -413,11 +781,11 @@ export default function App() {
                         Master Your 1st-Year CSE Foundations
                       </h1>
                       <p className="mt-2 text-sm sm:text-base text-slate-300">
-                        Practice topic-wise single-correct, multiple-correct, True/False and numerical questions across all 6 core subjects or take the 30-question Full Syllabus Mock Test.
+                        Practice topic-wise single-correct, multiple-correct, True/False and numerical questions across all 6 core subjects or simulate a real exam with the Full Syllabus Mock Test.
                       </p>
                     </div>
 
-                    <div className="grid grid-cols-3 gap-3 sm:gap-4 shrink-0">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 shrink-0">
                       <div className="rounded-2xl bg-white/10 backdrop-blur-xs px-4 py-3.5 text-center">
                         <div className="flex items-center justify-center gap-1.5 text-xs font-medium text-indigo-200">
                           <CheckCircle2 className="h-3.5 w-3.5" />
@@ -441,9 +809,69 @@ export default function App() {
                         </div>
                         <div className="mt-1 text-2xl font-extrabold">{totalQuestionBank}</div>
                       </div>
+                      <div
+                        className="rounded-2xl bg-gradient-to-br from-amber-500/25 to-orange-500/20 border border-amber-400/30 backdrop-blur-xs px-4 py-3.5 text-center"
+                        title={`Longest streak: ${streakLongest} day${streakLongest === 1 ? '' : 's'}`}
+                      >
+                        <div className="flex items-center justify-center gap-1 text-xs font-semibold text-amber-200">
+                          <Flame className="h-3.5 w-3.5 text-amber-300" />
+                          Streak
+                        </div>
+                        <div className="mt-1 text-2xl font-extrabold text-amber-300">
+                          {streakCurrent}d
+                        </div>
+                      </div>
                     </div>
                   </div>
                 </div>
+
+                {/* Dynamic Mistake Bank Quick-Launch Card */}
+                {mistakeCount > 0 && (
+                  <div className="rounded-2xl border-2 border-rose-200 bg-gradient-to-r from-rose-50 via-white to-amber-50/40 p-5 sm:p-6 shadow-xs">
+                    <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+                      <div className="flex items-start gap-4">
+                        <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-rose-600 text-white shadow-sm shadow-rose-200">
+                          <RotateCcw className="h-6 w-6" />
+                        </div>
+                        <div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="rounded-md bg-rose-600 px-2 py-0.5 text-[11px] font-bold uppercase tracking-wide text-white">
+                              Smart Mistake Bank
+                            </span>
+                            <span className="text-xs font-semibold text-rose-700">
+                              Auto-clears when answered correctly
+                            </span>
+                          </div>
+                          <h2 className="mt-1.5 text-lg sm:text-xl font-bold text-slate-900">
+                            Retry Mistakes ({mistakeCount}{' '}
+                            {mistakeCount === 1 ? 'Question' : 'Questions'})
+                          </h2>
+                          <p className="mt-1 text-sm text-slate-600">
+                            Focus directly on questions you missed earlier to turn weak spots into mastered topics before semester exams.
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setConfigTarget({
+                              id: 'mistakes',
+                              name: 'Mistake Bank Retry',
+                              code: 'SMART REVIEW',
+                              questionCounts: { total: mistakeCount }
+                            })
+                          }
+                          className="inline-flex items-center justify-center gap-2 rounded-xl bg-rose-600 px-5 py-3 text-sm font-semibold text-white shadow-sm hover:bg-rose-700 transition-colors cursor-pointer"
+                        >
+                          Retry Mistakes ({mistakeCount})
+                          <ArrowRight className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 {/* Full Syllabus Mock Card */}
                 <div className="rounded-2xl border-2 border-indigo-200 bg-gradient-to-br from-indigo-50 via-white to-slate-50 p-6 shadow-xs">
@@ -465,7 +893,7 @@ export default function App() {
                           Full Syllabus Comprehensive Mock Exam
                         </h2>
                         <p className="mt-1 text-sm text-slate-600">
-                          Simulates an end-semester cross-disciplinary check with balanced questions drawn from Electronics, Mechanical, Communication, Chemistry, Environment, and C/Python.
+                          Simulates an end-semester cross-disciplinary check with balanced questions drawn from Electronics, Mechanical, Communication, Chemistry, C/Python, and Calculus &amp; Linear Algebra.
                         </p>
                       </div>
                     </div>
@@ -490,16 +918,36 @@ export default function App() {
 
                 {/* 6 Subject Cards Grid */}
                 <div>
-                  <div className="flex items-center justify-between mb-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
                     <div className="flex items-center gap-2">
                       <BookOpen className="h-5 w-5 text-indigo-600" />
                       <h2 className="text-xl font-bold text-slate-900">
                         Subject-Wise Practice Modules
                       </h2>
                     </div>
-                    <span className="text-xs font-medium text-slate-500">
-                      6 AKTU 1st-Year CSE Subjects
-                    </span>
+
+                    <div className="flex items-center gap-3">
+                      {bookmarkCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setConfigTarget({
+                              id: 'bookmarks',
+                              name: 'Bookmarked Questions',
+                              code: 'FLAGGED REVIEW',
+                              questionCounts: { total: bookmarkCount }
+                            })
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-bold text-amber-800 hover:bg-amber-100 transition-colors cursor-pointer"
+                        >
+                          <Bookmark className="h-3.5 w-3.5 fill-amber-500 text-amber-600" />
+                          Flagged ({bookmarkCount})
+                        </button>
+                      )}
+                      <span className="text-xs font-medium text-slate-500">
+                        6 AKTU 1st-Year CSE Subjects
+                      </span>
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
@@ -507,6 +955,8 @@ export default function App() {
                       <QuizCard
                         key={subj.id}
                         subject={subj}
+                        masteredCount={progress?.masteredBySubject?.[subj.id] ?? subj.masteredCount ?? 0}
+                        mistakeCount={progress?.mistakesBySubject?.[subj.id] ?? subj.mistakeCount ?? 0}
                         onSelect={(selected) => setConfigTarget(selected)}
                       />
                     ))}
@@ -517,15 +967,41 @@ export default function App() {
 
             {/* ACTIVE QUIZ VIEW */}
             {view === 'quiz' && quizSession && currentQuestion && (
-              <div className="mx-auto max-w-3xl space-y-6">
+              <div className="mx-auto max-w-4xl space-y-5">
+                {/* Active Challenge Target Banner */}
+                {activeChallengeMeta && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-300 bg-gradient-to-r from-amber-50 to-indigo-50 px-5 py-3.5 shadow-2xs">
+                    <div className="flex items-center gap-2.5">
+                      <Swords className="h-5 w-5 text-amber-600 shrink-0" />
+                      <span className="text-sm font-bold text-slate-900">
+                        Challenge Mode vs {activeChallengeMeta.challengerName || 'A Friend'}
+                      </span>
+                    </div>
+                    <span className="inline-flex items-center rounded-full bg-indigo-600 px-3 py-1 text-xs font-extrabold text-white">
+                      Target to Beat: {activeChallengeMeta.challengerScore}%
+                    </span>
+                  </div>
+                )}
+
                 {/* Quiz Top Bar */}
                 <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs">
-                  <div className="flex items-center justify-between gap-4">
+                  <div className="flex flex-wrap items-center justify-between gap-4">
                     <div>
-                      <p className="text-xs font-semibold uppercase tracking-wider text-indigo-600">
-                        {quizSession.subjectName}
-                      </p>
-                      <div className="mt-0.5 flex items-center gap-3">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="text-xs font-semibold uppercase tracking-wider text-indigo-600">
+                          {quizSession.subjectName}
+                        </p>
+                        <span
+                          className={`rounded-md px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
+                            activeQuizMode === 'exam'
+                              ? 'bg-purple-100 text-purple-800'
+                              : 'bg-indigo-100 text-indigo-800'
+                          }`}
+                        >
+                          {activeQuizMode === 'exam' ? 'Exam Mode' : 'Practice Mode'}
+                        </span>
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-2.5">
                         <span className="text-base sm:text-lg font-bold text-slate-900">
                           Question {currentIndex + 1} of {quizSession.questions.length}
                         </span>
@@ -540,36 +1016,118 @@ export default function App() {
                       </div>
                     </div>
 
-                    <Timer
-                      secondsRemaining={secondsRemaining}
-                      totalSeconds={QUESTION_TIME_LIMIT}
-                      isPaused={Boolean(feedback) || isSubmitting}
-                      onTick={handleTimerTick}
-                      onExpire={handleTimerExpire}
-                    />
+                    <div className="flex items-center gap-2.5 flex-wrap">
+                      {/* Study Drawer Toggles */}
+                      <button
+                        type="button"
+                        onClick={() => openDrawerTab('formulas')}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-bold text-indigo-700 hover:bg-indigo-100 transition-colors cursor-pointer"
+                      >
+                        <Sigma className="h-4 w-4" />
+                        Formulas
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openDrawerTab('scratchpad')}
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer"
+                      >
+                        <PenTool className="h-4 w-4" />
+                        Scratchpad
+                      </button>
+
+                      {activeQuizMode === 'exam' ? (
+                        <Timer
+                          secondsRemaining={secondsRemaining}
+                          totalSeconds={examTotalSeconds}
+                          isPaused={isSubmitting}
+                          onTick={handleTimerTick}
+                          onExpire={handleTimerExpire}
+                        />
+                      ) : (
+                        <span className="inline-flex items-center rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-800">
+                          Untimed
+                        </span>
+                      )}
+                    </div>
                   </div>
 
                   {/* Progress Bar */}
                   <div className="mt-4">
+                    <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500 mb-1.5">
+                      <span>
+                        {activeQuizMode === 'exam'
+                          ? `${examAnsweredCount} of ${quizSession.questions.length} answered`
+                          : `${progressPercent}% completed`}
+                      </span>
+                      {activeQuizMode === 'exam' && (
+                        <button
+                          type="button"
+                          disabled={isSubmitting}
+                          onClick={() => submitExam(false)}
+                          className="inline-flex items-center gap-1 text-emerald-700 hover:text-emerald-800 font-bold cursor-pointer"
+                        >
+                          <CheckSquare className="h-3.5 w-3.5" />
+                          Submit Exam Early
+                        </button>
+                      )}
+                    </div>
                     <div className="h-2 w-full overflow-hidden rounded-full bg-slate-100">
                       <div
-                        className="h-full rounded-full bg-indigo-600 transition-all duration-300"
+                        className={`h-full rounded-full transition-all duration-300 ${
+                          activeQuizMode === 'exam' ? 'bg-purple-600' : 'bg-indigo-600'
+                        }`}
                         style={{ width: `${progressPercent}%` }}
                       />
                     </div>
                   </div>
+
+                  {/* Exam Mode Question Palette Navigator */}
+                  {activeQuizMode === 'exam' && (
+                    <div className="mt-4 flex flex-wrap gap-1.5 pt-3 border-t border-slate-100">
+                      {quizSession.questions.map((q, idx) => {
+                        const isCurrent = idx === currentIndex;
+                        const isAnswered = hasAnswerValue(examAnswers[q.id]);
+                        const isFlagged = progress?.bookmarkedIds?.includes(q.id);
+                        return (
+                          <button
+                            key={q.id}
+                            type="button"
+                            onClick={() => setCurrentIndex(idx)}
+                            className={`relative flex h-8 w-8 items-center justify-center rounded-lg text-xs font-bold border transition-all cursor-pointer ${
+                              isCurrent
+                                ? 'border-purple-600 bg-purple-600 text-white ring-2 ring-purple-200'
+                                : isAnswered
+                                  ? 'border-emerald-300 bg-emerald-50 text-emerald-800'
+                                  : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300'
+                            }`}
+                            title={`Question ${idx + 1}${isAnswered ? ' (answered)' : ''}${isFlagged ? ' (flagged)' : ''}`}
+                          >
+                            {idx + 1}
+                            {isFlagged && (
+                              <span className="absolute -top-1 -right-1 h-2.5 w-2.5 rounded-full bg-amber-400 border border-white" />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
 
                 <QuestionRenderer
                   question={currentQuestion}
                   questionIndex={currentIndex}
                   totalQuestions={quizSession.questions.length}
-                  userAnswer={userAnswer}
-                  onChangeAnswer={setUserAnswer}
-                  feedback={feedback}
+                  quizMode={activeQuizMode}
+                  userAnswer={displayedAnswer}
+                  onChangeAnswer={handleChangeAnswer}
+                  feedback={activeQuizMode === 'practice' ? feedback : null}
                   isSubmitting={isSubmitting}
-                  onSubmit={() => submitCurrentAnswer(false)}
+                  isBookmarked={progress?.bookmarkedIds?.includes(currentQuestion.id)}
+                  onToggleBookmark={handleToggleBookmark}
+                  onSubmit={submitCurrentAnswer}
                   onNext={handleNextQuestion}
+                  onPrev={handlePrevQuestion}
+                  onFinishExam={() => submitExam(false)}
                 />
               </div>
             )}
@@ -578,9 +1136,18 @@ export default function App() {
             {view === 'results' && (
               <ResultsScreen
                 result={activeResult}
+                challengeMeta={activeChallengeMeta}
+                bookmarkedIds={progress?.bookmarkedIds || []}
+                onToggleBookmark={handleToggleBookmark}
                 onRetake={handleRetakeFromResults}
-                onBackHome={() => setView('dashboard')}
-                onViewAnalytics={() => setView('analytics')}
+                onBackHome={() => {
+                  setActiveChallengeMeta(null);
+                  setView('dashboard');
+                }}
+                onViewAnalytics={() => {
+                  setActiveChallengeMeta(null);
+                  setView('analytics');
+                }}
               />
             )}
 
@@ -596,6 +1163,17 @@ export default function App() {
           </>
         )}
       </main>
+
+      {/* Collapsible Formula & Scratchpad Slide-Over Drawer */}
+      <QuizToolsDrawer
+        isOpen={view === 'quiz' && drawerOpen}
+        onClose={() => setDrawerOpen(false)}
+        activeSubjectId={currentQuestion?.subjectId || quizSession?.subjectId}
+        initialTab={drawerTab}
+        notes={scratchNotes}
+        onNotesChange={setScratchNotes}
+        canvasDataRef={canvasDataRef}
+      />
 
       {/* Quiz Configuration Modal */}
       <QuizConfigModal

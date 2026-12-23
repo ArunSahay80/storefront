@@ -2,12 +2,34 @@ import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SUBJECTS, QUESTIONS } from './seedData.js';
+import { QUESTION_META } from './questionMeta.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DB_PATH = path.join(__dirname, '..', 'quiz.db');
 
 export const db = new DatabaseSync(DB_PATH);
+
+export function getLocalDateString(date = new Date()) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function getPreviousDateString(dateStr) {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(y, m - 1, d);
+  dt.setDate(dt.getDate() - 1);
+  return getLocalDateString(dt);
+}
+
+function ensureColumn(tableName, columnName, definitionSql) {
+  const cols = db.prepare(`PRAGMA table_info(${tableName})`).all();
+  if (!cols.some((c) => c.name === columnName)) {
+    db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${definitionSql}`);
+  }
+}
 
 export function initDatabase() {
   // Migrate: older databases had an 'open_ended' question type and keyword columns.
@@ -45,6 +67,8 @@ export function initDatabase() {
       unit TEXT,
       tolerance REAL NOT NULL DEFAULT 0,
       explanation TEXT NOT NULL,
+      badges_json TEXT NOT NULL DEFAULT '[]',
+      key_formula TEXT,
       FOREIGN KEY (subject_id) REFERENCES subjects(id)
     );
 
@@ -53,6 +77,7 @@ export function initDatabase() {
       subject_id TEXT NOT NULL,
       subject_name TEXT NOT NULL,
       mode TEXT NOT NULL,
+      quiz_mode TEXT NOT NULL DEFAULT 'practice',
       difficulty TEXT NOT NULL,
       total_questions INTEGER NOT NULL,
       correct_count INTEGER NOT NULL,
@@ -62,7 +87,48 @@ export function initDatabase() {
       answers_json TEXT NOT NULL,
       created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
     );
+
+    CREATE TABLE IF NOT EXISTS user_progress (
+      user_id TEXT NOT NULL DEFAULT 'default',
+      question_id INTEGER NOT NULL,
+      is_mastered INTEGER NOT NULL DEFAULT 0,
+      in_mistake_bank INTEGER NOT NULL DEFAULT 0,
+      is_bookmarked INTEGER NOT NULL DEFAULT 0,
+      attempts_count INTEGER NOT NULL DEFAULT 0,
+      correct_count INTEGER NOT NULL DEFAULT 0,
+      last_answered_at TEXT,
+      PRIMARY KEY (user_id, question_id),
+      FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS user_streaks (
+      user_id TEXT PRIMARY KEY,
+      current_streak INTEGER NOT NULL DEFAULT 0,
+      longest_streak INTEGER NOT NULL DEFAULT 0,
+      last_active_date TEXT,
+      active_dates_json TEXT NOT NULL DEFAULT '[]'
+    );
+
+    CREATE TABLE IF NOT EXISTS challenges (
+      id TEXT PRIMARY KEY,
+      subject_id TEXT NOT NULL,
+      subject_name TEXT NOT NULL,
+      difficulty TEXT NOT NULL DEFAULT 'All',
+      quiz_mode TEXT NOT NULL DEFAULT 'exam',
+      question_ids_json TEXT NOT NULL,
+      challenger_name TEXT NOT NULL DEFAULT 'A Friend',
+      challenger_score REAL NOT NULL DEFAULT 0,
+      challenger_correct INTEGER NOT NULL DEFAULT 0,
+      total_questions INTEGER NOT NULL DEFAULT 0,
+      time_taken_seconds INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
   `);
+
+  // Safe migrations for existing databases
+  ensureColumn('questions', 'badges_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn('questions', 'key_formula', 'TEXT');
+  ensureColumn('attempts', 'quiz_mode', "TEXT NOT NULL DEFAULT 'practice'");
 
   // Upsert subjects so metadata stays fresh
   const upsertSubject = db.prepare(`
@@ -104,8 +170,9 @@ export function initDatabase() {
     const insertQuestion = db.prepare(`
       INSERT INTO questions (
         subject_id, difficulty, type, topic, question,
-        options_json, correct_answer, unit, tolerance, explanation
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        options_json, correct_answer, unit, tolerance, explanation,
+        badges_json, key_formula
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     db.exec('BEGIN');
@@ -115,7 +182,8 @@ export function initDatabase() {
       db.prepare(`DELETE FROM subjects WHERE id NOT IN (${placeholders})`).run(
         ...activeSubjectIds
       );
-      for (const q of QUESTIONS) {
+      QUESTIONS.forEach((q, idx) => {
+        const meta = QUESTION_META[idx + 1] || {};
         insertQuestion.run(
           q.subjectId,
           q.difficulty,
@@ -128,11 +196,33 @@ export function initDatabase() {
             : String(q.correctAnswer),
           q.unit || null,
           q.tolerance ?? 0,
-          q.explanation
+          q.explanation,
+          JSON.stringify(q.badges || meta.badges || []),
+          q.keyFormula || meta.keyFormula || null
         );
-      }
+      });
       db.exec('COMMIT');
       console.log(`Synced ${QUESTIONS.length} AKTU B.Tech 1st Year CSE questions.`);
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  } else {
+    // Preserve existing question IDs while keeping badges/key_formula synced
+    const updateMeta = db.prepare(`
+      UPDATE questions
+      SET badges_json = ?, key_formula = ?
+      WHERE subject_id = ? AND question = ?
+    `);
+    db.exec('BEGIN');
+    try {
+      QUESTIONS.forEach((q, idx) => {
+        const meta = QUESTION_META[idx + 1] || {};
+        const badges = q.badges || meta.badges || [];
+        const keyFormula = q.keyFormula || meta.keyFormula || null;
+        updateMeta.run(JSON.stringify(badges), keyFormula, q.subjectId, q.question);
+      });
+      db.exec('COMMIT');
     } catch (err) {
       db.exec('ROLLBACK');
       throw err;
@@ -144,6 +234,7 @@ export function evaluateAnswer(questionRow, userAnswer) {
   const type = questionRow.type;
   const base = {
     explanation: questionRow.explanation,
+    keyFormula: questionRow.key_formula || null,
     unit: questionRow.unit || null
   };
 
@@ -185,4 +276,253 @@ export function evaluateAnswer(questionRow, userAnswer) {
     normalizedUser.toLowerCase() === questionRow.correct_answer.trim().toLowerCase();
 
   return { ...base, isCorrect, correctAnswer: questionRow.correct_answer };
+}
+
+export function recordQuestionOutcome(userId = 'default', questionId, isCorrect) {
+  const qId = Number(questionId);
+  if (!Number.isFinite(qId)) return;
+  const exists = db.prepare('SELECT id FROM questions WHERE id = ?').get(qId);
+  if (!exists) return;
+
+  const now = new Date().toISOString();
+  const existing = db
+    .prepare('SELECT * FROM user_progress WHERE user_id = ? AND question_id = ?')
+    .get(userId, qId);
+
+  if (!existing) {
+    db.prepare(`
+      INSERT INTO user_progress (
+        user_id, question_id, is_mastered, in_mistake_bank,
+        is_bookmarked, attempts_count, correct_count, last_answered_at
+      ) VALUES (?, ?, ?, ?, 0, 1, ?, ?)
+    `).run(userId, qId, isCorrect ? 1 : 0, isCorrect ? 0 : 1, isCorrect ? 1 : 0, now);
+    return;
+  }
+
+  // Answering correctly masters the question and clears it from the mistake bank.
+  // Answering incorrectly puts it into the mistake bank (until retried correctly).
+  const isMastered = isCorrect ? 1 : existing.is_mastered;
+  const inMistakeBank = isCorrect ? 0 : 1;
+
+  db.prepare(`
+    UPDATE user_progress
+    SET is_mastered = ?,
+        in_mistake_bank = ?,
+        attempts_count = attempts_count + 1,
+        correct_count = correct_count + ?,
+        last_answered_at = ?
+    WHERE user_id = ? AND question_id = ?
+  `).run(isMastered, inMistakeBank, isCorrect ? 1 : 0, now, userId, qId);
+}
+
+export function toggleBookmark(userId = 'default', questionId) {
+  const qId = Number(questionId);
+  if (!Number.isFinite(qId)) return { bookmarked: false };
+  const exists = db.prepare('SELECT id FROM questions WHERE id = ?').get(qId);
+  if (!exists) return { bookmarked: false };
+
+  const existing = db
+    .prepare('SELECT is_bookmarked FROM user_progress WHERE user_id = ? AND question_id = ?')
+    .get(userId, qId);
+
+  if (!existing) {
+    db.prepare(`
+      INSERT INTO user_progress (user_id, question_id, is_bookmarked)
+      VALUES (?, ?, 1)
+    `).run(userId, qId);
+    return { bookmarked: true };
+  }
+
+  const nextVal = existing.is_bookmarked ? 0 : 1;
+  db.prepare(`
+    UPDATE user_progress
+    SET is_bookmarked = ?
+    WHERE user_id = ? AND question_id = ?
+  `).run(nextVal, userId, qId);
+  return { bookmarked: Boolean(nextVal) };
+}
+
+export function updateStreak(userId = 'default', referenceDateStr = null) {
+  const today = referenceDateStr || getLocalDateString();
+  const yesterday = getPreviousDateString(today);
+
+  const row = db
+    .prepare('SELECT * FROM user_streaks WHERE user_id = ?')
+    .get(userId);
+
+  if (!row) {
+    db.prepare(`
+      INSERT INTO user_streaks (user_id, current_streak, longest_streak, last_active_date, active_dates_json)
+      VALUES (?, 1, 1, ?, ?)
+    `).run(userId, today, JSON.stringify([today]));
+    return {
+      current: 1,
+      longest: 1,
+      lastActiveDate: today,
+      activeToday: true
+    };
+  }
+
+  let activeDates = [];
+  try {
+    activeDates = JSON.parse(row.active_dates_json || '[]');
+  } catch {
+    activeDates = [];
+  }
+  if (!activeDates.includes(today)) {
+    activeDates.push(today);
+    if (activeDates.length > 90) activeDates = activeDates.slice(-90);
+  }
+
+  let current = row.current_streak || 0;
+  let longest = row.longest_streak || 0;
+
+  if (row.last_active_date === today) {
+    current = Math.max(1, current);
+  } else if (row.last_active_date === yesterday) {
+    current += 1;
+  } else {
+    current = 1;
+  }
+
+  longest = Math.max(longest, current);
+
+  db.prepare(`
+    UPDATE user_streaks
+    SET current_streak = ?,
+        longest_streak = ?,
+        last_active_date = ?,
+        active_dates_json = ?
+    WHERE user_id = ?
+  `).run(current, longest, today, JSON.stringify(activeDates), userId);
+
+  return {
+    current,
+    longest,
+    lastActiveDate: today,
+    activeToday: true
+  };
+}
+
+export function getStreak(userId = 'default') {
+  const today = getLocalDateString();
+  const yesterday = getPreviousDateString(today);
+  const row = db
+    .prepare('SELECT * FROM user_streaks WHERE user_id = ?')
+    .get(userId);
+
+  if (!row) {
+    return {
+      current: 0,
+      longest: 0,
+      lastActiveDate: null,
+      activeToday: false,
+      activeDates: []
+    };
+  }
+
+  const isAlive = row.last_active_date === today || row.last_active_date === yesterday;
+  let activeDates = [];
+  try {
+    activeDates = JSON.parse(row.active_dates_json || '[]');
+  } catch {
+    activeDates = [];
+  }
+
+  return {
+    current: isAlive ? row.current_streak : 0,
+    longest: row.longest_streak || 0,
+    lastActiveDate: row.last_active_date || null,
+    activeToday: row.last_active_date === today,
+    activeDates
+  };
+}
+
+export function getProgressSnapshot(userId = 'default') {
+  const rows = db
+    .prepare(`
+      SELECT p.question_id, p.is_mastered, p.in_mistake_bank, p.is_bookmarked, q.subject_id
+      FROM user_progress p
+      JOIN questions q ON q.id = p.question_id
+      WHERE p.user_id = ?
+    `)
+    .all(userId);
+
+  const mistakeBankIds = [];
+  const masteredIds = [];
+  const bookmarkedIds = [];
+  const masteredBySubject = {};
+  const mistakesBySubject = {};
+
+  for (const r of rows) {
+    if (r.in_mistake_bank) {
+      mistakeBankIds.push(r.question_id);
+      mistakesBySubject[r.subject_id] = (mistakesBySubject[r.subject_id] || 0) + 1;
+    }
+    if (r.is_mastered) {
+      masteredIds.push(r.question_id);
+      masteredBySubject[r.subject_id] = (masteredBySubject[r.subject_id] || 0) + 1;
+    }
+    if (r.is_bookmarked) {
+      bookmarkedIds.push(r.question_id);
+    }
+  }
+
+  return {
+    mistakeBankIds,
+    masteredIds,
+    bookmarkedIds,
+    masteredBySubject,
+    mistakesBySubject,
+    streak: getStreak(userId)
+  };
+}
+
+export function syncGuestProgress(userId = 'default', payload = {}) {
+  const {
+    mistakeBankIds = [],
+    masteredIds = [],
+    bookmarkedIds = []
+  } = payload || {};
+
+  const validIds = new Set(
+    db.prepare('SELECT id FROM questions').all().map((r) => r.id)
+  );
+
+  db.exec('BEGIN');
+  try {
+    const upsertFlag = (qId, column, value) => {
+      if (!validIds.has(Number(qId))) return;
+      const existing = db
+        .prepare('SELECT question_id FROM user_progress WHERE user_id = ? AND question_id = ?')
+        .get(userId, Number(qId));
+      if (!existing) {
+        db.prepare(`
+          INSERT INTO user_progress (user_id, question_id, ${column})
+          VALUES (?, ?, ?)
+        `).run(userId, Number(qId), value ? 1 : 0);
+      } else {
+        db.prepare(`
+          UPDATE user_progress
+          SET ${column} = ?
+          WHERE user_id = ? AND question_id = ?
+        `).run(value ? 1 : 0, userId, Number(qId));
+      }
+    };
+
+    for (const id of masteredIds) upsertFlag(id, 'is_mastered', true);
+    for (const id of mistakeBankIds) {
+      if (!masteredIds.includes(id)) {
+        upsertFlag(id, 'in_mistake_bank', true);
+      }
+    }
+    for (const id of bookmarkedIds) upsertFlag(id, 'is_bookmarked', true);
+
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  return getProgressSnapshot(userId);
 }

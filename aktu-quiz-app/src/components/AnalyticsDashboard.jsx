@@ -279,8 +279,19 @@ export default function AnalyticsDashboard({
                       <td className="whitespace-nowrap px-6 py-4 text-slate-600">
                         {attempt.createdAt}
                       </td>
-                      <td className="px-6 py-4 font-semibold text-slate-900">
-                        {attempt.subjectName}
+                      <td className="px-6 py-4">
+                        <div className="font-semibold text-slate-900">
+                          {attempt.subjectName}
+                        </div>
+                        <span
+                          className={`mt-1 inline-flex items-center rounded-md px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
+                            attempt.quizMode === 'exam'
+                              ? 'bg-purple-50 text-purple-700'
+                              : 'bg-indigo-50 text-indigo-700'
+                          }`}
+                        >
+                          {attempt.quizMode === 'exam' ? 'Exam' : 'Practice'}
+                        </span>
                       </td>
                       <td className="whitespace-nowrap px-6 py-4">
                         <span className="rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-medium text-slate-700">
