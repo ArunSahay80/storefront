@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 
 const PORT = 3099;
 const BASE = `http://localhost:${PORT}`;
@@ -68,42 +69,118 @@ try {
   assert.equal(elecEasyData.questions.length, 5);
   assert.ok(elecEasyData.questions.every((q) => q.difficulty === 'Easy'));
 
-  // 4. Verify MSQ and numerical evaluation
+  // 4. Verify MSQ and numerical evaluation + keyFormula/badges + Mistake Bank
   const progRes = await fetch(
     `${BASE}/api/questions?subjectId=programming&difficulty=All&count=20`
   );
   const progData = await progRes.json();
   assert.ok(progData.questions.every((q) => q.type !== 'open_ended'), 'No open-ended questions');
+  assert.ok(
+    progData.questions.every((q) => q.keyFormula === undefined),
+    'keyFormula must not leak before submission'
+  );
+  assert.ok(
+    progData.questions.some((q) => Array.isArray(q.badges) && q.badges.length > 0),
+    'Expected PYQ / High Weightage badges on questions'
+  );
+
+  const TEST_USER = { 'Content-Type': 'application/json', 'X-User-Id': 'verify-test-user' };
 
   const msqQ = progData.questions.find((q) => q.type === 'msq' && q.topic === 'Python Data Structures');
   assert.ok(msqQ, 'Expected Python mutability MSQ');
   const evalPost = (questionId, userAnswer) =>
     fetch(`${BASE}/api/evaluate`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: TEST_USER,
       body: JSON.stringify({ questionId, userAnswer })
     }).then((r) => r.json());
 
   const msqPass = await evalPost(msqQ.id, ['list', 'dict', 'set']);
   assert.equal(msqPass.isCorrect, true);
+  assert.ok(msqPass.keyFormula, 'Expected keyFormula on evaluation');
   assert.deepEqual([...msqPass.correctAnswer].sort(), ['dict', 'list', 'set']);
   assert.equal((await evalPost(msqQ.id, ['list', 'dict'])).isCorrect, false, 'partial must fail');
   assert.equal((await evalPost(msqQ.id, ['list', 'dict', 'set', 'tuple'])).isCorrect, false);
 
   const numQ = progData.questions.find((q) => q.type === 'numerical' && q.topic === 'Python Basics');
   assert.ok(numQ, 'Expected Python numerical question');
-  assert.equal((await evalPost(numQ.id, '6')).isCorrect, true);
   assert.equal((await evalPost(numQ.id, '7')).isCorrect, false);
+  let progSnap = await fetch(`${BASE}/api/progress`, { headers: { 'X-User-Id': 'verify-test-user' } }).then((r) => r.json());
+  assert.ok(progSnap.mistakeBankIds.includes(numQ.id), 'Wrong answer must enter Mistake Bank');
+
+  // Retry correctly -> removed from Mistake Bank & added to mastered
+  assert.equal((await evalPost(numQ.id, '6')).isCorrect, true);
+  progSnap = await fetch(`${BASE}/api/progress`, { headers: { 'X-User-Id': 'verify-test-user' } }).then((r) => r.json());
+  assert.ok(!progSnap.mistakeBankIds.includes(numQ.id), 'Correct retry must remove from Mistake Bank');
+  assert.ok(progSnap.masteredIds.includes(numQ.id), 'Correct answer must mark mastered');
+  assert.ok(progSnap.masteredBySubject.programming >= 1, 'Expected subject mastery count');
+
+  // Verify empty answer fails
   assert.equal((await evalPost(numQ.id, '')).isCorrect, false);
 
-  // 5. Verify Attempt Persistence + Analytics + Cleanup
-  const createAttemptRes = await fetch(`${BASE}/api/attempts`, {
+  // Verify Bookmark toggle
+  const bmOn = await fetch(`${BASE}/api/progress/bookmarks/toggle`, {
+    method: 'POST',
+    headers: TEST_USER,
+    body: JSON.stringify({ questionId: numQ.id })
+  }).then((r) => r.json());
+  assert.equal(bmOn.bookmarked, true);
+  const bmOff = await fetch(`${BASE}/api/progress/bookmarks/toggle`, {
+    method: 'POST',
+    headers: TEST_USER,
+    body: JSON.stringify({ questionId: numQ.id })
+  }).then((r) => r.json());
+  assert.equal(bmOff.bookmarked, false);
+
+  // Verify Exam Mode batch evaluation
+  const batchRes = await fetch(`${BASE}/api/evaluate/batch`, {
+    method: 'POST',
+    headers: TEST_USER,
+    body: JSON.stringify({
+      items: [
+        { questionId: msqQ.id, userAnswer: ['list', 'dict', 'set'] },
+        { questionId: numQ.id, userAnswer: '6' }
+      ]
+    })
+  });
+  assert.equal(batchRes.status, 200);
+  const batchData = await batchRes.json();
+  assert.equal(batchData.totalQuestions, 2);
+  assert.equal(batchData.correctCount, 2);
+  assert.equal(batchData.scorePercent, 100);
+
+  // Verify 1v1 Challenge link creation & deterministic retrieval
+  const chRes = await fetch(`${BASE}/api/challenges`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      subjectId: 'programming',
+      subjectName: 'Programming Languages',
+      quizMode: 'exam',
+      questionIds: [msqQ.id, numQ.id],
+      challengerName: 'TestRunner',
+      challengerScore: 80,
+      challengerCorrect: 1,
+      totalQuestions: 2,
+      timeTakenSeconds: 45
+    })
+  });
+  assert.equal(chRes.status, 201);
+  const chCreated = await chRes.json();
+  assert.ok(chCreated.sharePath.includes('challenge=true'));
+  const chGet = await fetch(`${BASE}/api/challenges/${chCreated.challengeId}`).then((r) => r.json());
+  assert.equal(chGet.challenge.challengerScore, 80);
+  assert.deepEqual(chGet.questions.map((q) => q.id), [msqQ.id, numQ.id]);
+
+  // 5. Verify Attempt Persistence + Streak + Analytics + Cleanup
+  const createAttemptRes = await fetch(`${BASE}/api/attempts`, {
+    method: 'POST',
+    headers: TEST_USER,
     body: JSON.stringify({
       subjectId: 'electronics',
       subjectName: 'Fundamentals of Electronics Engineering',
       mode: 'subject',
+      quizMode: 'exam',
       difficulty: 'All',
       totalQuestions: 5,
       correctCount: 4,
@@ -114,8 +191,10 @@ try {
     })
   });
   assert.equal(createAttemptRes.status, 201);
-  const { attempt } = await createAttemptRes.json();
+  const { attempt, progress: attemptProgress } = await createAttemptRes.json();
   assert.equal(attempt.scorePercent, 80);
+  assert.equal(attempt.quizMode, 'exam');
+  assert.ok(attemptProgress.streak.current >= 1, 'Expected streak to increment');
 
   const analyticsRes = await fetch(`${BASE}/api/analytics`);
   const analyticsData = await analyticsRes.json();
@@ -133,4 +212,13 @@ try {
   console.log('ALL FULL-STACK VERIFICATION CHECKS PASSED!');
 } finally {
   server.kill();
+  try {
+    const cleanupDb = new DatabaseSync('quiz.db');
+    cleanupDb.prepare('DELETE FROM user_progress WHERE user_id = ?').run('verify-test-user');
+    cleanupDb.prepare('DELETE FROM user_streaks WHERE user_id = ?').run('verify-test-user');
+    cleanupDb.prepare('DELETE FROM challenges WHERE challenger_name = ?').run('TestRunner');
+    cleanupDb.close();
+  } catch {
+    // ignore cleanup error
+  }
 }
