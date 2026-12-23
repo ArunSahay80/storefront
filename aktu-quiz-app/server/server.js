@@ -13,7 +13,13 @@ import {
   toggleBookmark,
   updateStreak,
   getProgressSnapshot,
-  syncGuestProgress
+  syncGuestProgress,
+  getUserSettings,
+  saveUserSettings,
+  getUserXpSummary,
+  awardLeaderboardXp,
+  getLeaderboard,
+  resetUserAllProgress
 } from './db.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -190,7 +196,9 @@ app.get('/api/subjects', (req, res) => {
         averageScore: Math.round(statsRow.averageScore * 10) / 10,
         bestScore: Math.round(statsRow.bestScore * 10) / 10
       },
-      progress
+      progress,
+      xp: getUserXpSummary(userId),
+      settings: getUserSettings(userId)
     });
   } catch (err) {
     console.error('Error fetching subjects:', err);
@@ -520,6 +528,94 @@ app.post('/api/progress/sync', (req, res) => {
   }
 });
 
+app.post('/api/progress/reset', (req, res) => {
+  try {
+    const userId = getUserId(req);
+    const result = resetUserAllProgress(userId);
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    console.error('Error resetting progress:', err);
+    res.status(500).json({ error: 'Failed to reset progress' });
+  }
+});
+
+app.get('/api/settings', (req, res) => {
+  try {
+    const userId = getUserId(req);
+    res.json({ settings: getUserSettings(userId) });
+  } catch (err) {
+    console.error('Error fetching settings:', err);
+    res.status(500).json({ error: 'Failed to load settings' });
+  }
+});
+
+app.put('/api/settings', (req, res) => {
+  try {
+    const userId = getUserId(req);
+    const settings = saveUserSettings(userId, req.body || {});
+    res.json({
+      settings,
+      leaderboard: getLeaderboard('all', userId),
+      xp: getUserXpSummary(userId)
+    });
+  } catch (err) {
+    console.error('Error saving settings:', err);
+    res.status(500).json({ error: 'Failed to save settings' });
+  }
+});
+
+app.get('/api/leaderboard', (req, res) => {
+  try {
+    const userId = getUserId(req);
+    const filter = ['all', 'week', 'arcade'].includes(req.query.filter)
+      ? req.query.filter
+      : 'all';
+    const entries = getLeaderboard(filter, userId);
+    res.json({
+      filter,
+      entries,
+      xp: getUserXpSummary(userId)
+    });
+  } catch (err) {
+    console.error('Error loading leaderboard:', err);
+    res.status(500).json({ error: 'Failed to load leaderboard' });
+  }
+});
+
+app.post('/api/leaderboard/score', (req, res) => {
+  try {
+    const userId = getUserId(req);
+    const {
+      xpDelta = 0,
+      source = 'arcade',
+      displayName,
+      branch,
+      avatarIcon,
+      avatarColor,
+      streak
+    } = req.body || {};
+
+    const xp = awardLeaderboardXp({
+      userId,
+      xpDelta,
+      source: source === 'quiz' ? 'quiz' : 'arcade',
+      displayName,
+      branch,
+      avatarIcon,
+      avatarColor,
+      streak
+    });
+
+    res.status(201).json({
+      xp,
+      entries: getLeaderboard(source === 'arcade' ? 'arcade' : 'all', userId)
+    });
+  } catch (err) {
+    console.error('Error updating leaderboard score:', err);
+    res.status(500).json({ error: 'Failed to record score' });
+  }
+});
+
 app.get('/api/attempts', (_req, res) => {
   try {
     const rows = db
@@ -577,6 +673,8 @@ app.post('/api/attempts', (req, res) => {
         JSON.stringify(answers || [])
       );
 
+    let xpEarned = 0;
+    let xpSummary;
     if (trackProgress) {
       if (Array.isArray(answers) && answers.length > 0) {
         db.exec('BEGIN');
@@ -592,7 +690,14 @@ app.post('/api/attempts', (req, res) => {
           throw err;
         }
       }
-      updateStreak(userId);
+      const streakAfter = updateStreak(userId);
+      xpEarned = (Number(correctCount) || 0) * 10 + 25;
+      xpSummary = awardLeaderboardXp({
+        userId,
+        xpDelta: xpEarned,
+        source: 'quiz',
+        streak: streakAfter.current
+      });
     }
 
     const saved = db
@@ -601,7 +706,9 @@ app.post('/api/attempts', (req, res) => {
 
     res.status(201).json({
       attempt: formatAttemptRow(saved),
-      progress: trackProgress ? getProgressSnapshot(userId) : undefined
+      progress: trackProgress ? getProgressSnapshot(userId) : undefined,
+      xpEarned: trackProgress ? xpEarned : 0,
+      xp: xpSummary
     });
   } catch (err) {
     console.error('Error saving attempt:', err);

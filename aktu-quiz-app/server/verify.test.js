@@ -203,6 +203,47 @@ try {
 
   await fetch(`${BASE}/api/attempts/${attempt.id}`, { method: 'DELETE' });
 
+  // 5b. Verify Settings & Leaderboard API routes
+  const putSettingsRes = await fetch(`${BASE}/api/settings`, {
+    method: 'PUT',
+    headers: TEST_USER,
+    body: JSON.stringify({
+      displayName: 'Test_AKTU_Bot',
+      branch: 'CS-AI',
+      avatarIcon: 'Rocket',
+      avatarColor: 'violet',
+      darkMode: true,
+      soundEnabled: false,
+      defaultQuizMode: 'exam',
+      defaultTimerSeconds: 45
+    })
+  });
+  assert.equal(putSettingsRes.status, 200);
+  const putSettingsData = await putSettingsRes.json();
+  assert.equal(putSettingsData.settings.displayName, 'Test_AKTU_Bot');
+  assert.equal(putSettingsData.settings.branch, 'CS-AI');
+  assert.equal(putSettingsData.settings.darkMode, true);
+  assert.equal(putSettingsData.settings.defaultTimerSeconds, 45);
+
+  const postScoreRes = await fetch(`${BASE}/api/leaderboard/score`, {
+    method: 'POST',
+    headers: TEST_USER,
+    body: JSON.stringify({ xpDelta: 120, source: 'arcade' })
+  });
+  assert.equal(postScoreRes.status, 201);
+  const postScoreData = await postScoreRes.json();
+  assert.ok(postScoreData.xp.arcadeXp >= 120, 'Arcade XP must accumulate');
+
+  for (const filter of ['all', 'week', 'arcade']) {
+    const lbRes = await fetch(`${BASE}/api/leaderboard?filter=${filter}`, {
+      headers: { 'X-User-Id': 'verify-test-user' }
+    });
+    assert.equal(lbRes.status, 200);
+    const lbData = await lbRes.json();
+    assert.ok(lbData.entries.length >= 8, `Expected seeded leaderboard entries for ${filter}`);
+    assert.ok(lbData.entries.some((e) => e.userId === 'verify-test-user'), 'Test user must appear in leaderboard');
+  }
+
   // 6. Verify static built frontend is served
   const htmlRes = await fetch(`${BASE}/`);
   assert.equal(htmlRes.status, 200);
@@ -216,6 +257,8 @@ try {
     const cleanupDb = new DatabaseSync('quiz.db');
     cleanupDb.prepare('DELETE FROM user_progress WHERE user_id = ?').run('verify-test-user');
     cleanupDb.prepare('DELETE FROM user_streaks WHERE user_id = ?').run('verify-test-user');
+    cleanupDb.prepare('DELETE FROM user_settings WHERE user_id = ?').run('verify-test-user');
+    cleanupDb.prepare('DELETE FROM leaderboard WHERE user_id = ?').run('verify-test-user');
     cleanupDb.prepare('DELETE FROM challenges WHERE challenger_name = ?').run('TestRunner');
     cleanupDb.close();
   } catch {

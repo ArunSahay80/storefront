@@ -123,12 +123,71 @@ export function initDatabase() {
       time_taken_seconds INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
     );
+
+    CREATE TABLE IF NOT EXISTS user_settings (
+      user_id TEXT PRIMARY KEY,
+      display_name TEXT NOT NULL DEFAULT 'AKTU_Coder_101',
+      avatar_icon TEXT NOT NULL DEFAULT 'Code2',
+      avatar_color TEXT NOT NULL DEFAULT 'indigo',
+      branch TEXT NOT NULL DEFAULT 'CSE',
+      dark_mode INTEGER NOT NULL DEFAULT 0,
+      sound_enabled INTEGER NOT NULL DEFAULT 1,
+      default_quiz_mode TEXT NOT NULL DEFAULT 'practice',
+      default_timer_seconds INTEGER NOT NULL DEFAULT 60,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
+
+    CREATE TABLE IF NOT EXISTS leaderboard (
+      user_id TEXT PRIMARY KEY,
+      display_name TEXT NOT NULL,
+      branch TEXT NOT NULL DEFAULT 'CSE',
+      avatar_icon TEXT NOT NULL DEFAULT 'Code2',
+      avatar_color TEXT NOT NULL DEFAULT 'indigo',
+      streak INTEGER NOT NULL DEFAULT 0,
+      total_xp INTEGER NOT NULL DEFAULT 0,
+      weekly_xp INTEGER NOT NULL DEFAULT 0,
+      arcade_xp INTEGER NOT NULL DEFAULT 0,
+      is_seed INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
   `);
 
   // Safe migrations for existing databases
   ensureColumn('questions', 'badges_json', "TEXT NOT NULL DEFAULT '[]'");
   ensureColumn('questions', 'key_formula', 'TEXT');
   ensureColumn('attempts', 'quiz_mode', "TEXT NOT NULL DEFAULT 'practice'");
+
+  // Seed realistic AKTU students on the leaderboard so it looks active immediately
+  const SEED_STUDENTS = [
+    { id: 'seed_1', name: 'Ananya_Verma', branch: 'CSE', icon: 'Sparkles', color: 'violet', streak: 14, totalXp: 2840, weeklyXp: 680, arcadeXp: 1120 },
+    { id: 'seed_2', name: 'Rohan_Bitwise', branch: 'CS-AI', icon: 'Cpu', color: 'indigo', streak: 11, totalXp: 2490, weeklyXp: 720, arcadeXp: 980 },
+    { id: 'seed_3', name: 'Priya_Sharma', branch: 'IT', icon: 'Zap', color: 'emerald', streak: 9, totalXp: 2180, weeklyXp: 540, arcadeXp: 860 },
+    { id: 'seed_4', name: 'Karan_Stack', branch: 'CSE', icon: 'Terminal', color: 'cyan', streak: 7, totalXp: 1840, weeklyXp: 610, arcadeXp: 740 },
+    { id: 'seed_5', name: 'Sneha_OpAmp', branch: 'ECE', icon: 'Rocket', color: 'amber', streak: 6, totalXp: 1590, weeklyXp: 420, arcadeXp: 520 },
+    { id: 'seed_6', name: 'Dev_Euler', branch: 'CS-AI', icon: 'Code2', color: 'rose', streak: 5, totalXp: 1310, weeklyXp: 390, arcadeXp: 610 },
+    { id: 'seed_7', name: 'Ishaan_Py', branch: 'CSE', icon: 'Flame', color: 'indigo', streak: 4, totalXp: 1020, weeklyXp: 310, arcadeXp: 450 },
+    { id: 'seed_8', name: 'Meera_Logic', branch: 'IT', icon: 'Shield', color: 'teal', streak: 3, totalXp: 780, weeklyXp: 240, arcadeXp: 320 }
+  ];
+
+  const insertSeed = db.prepare(`
+    INSERT OR IGNORE INTO leaderboard (
+      user_id, display_name, branch, avatar_icon, avatar_color,
+      streak, total_xp, weekly_xp, arcade_xp, is_seed
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+  `);
+  for (const st of SEED_STUDENTS) {
+    insertSeed.run(
+      st.id,
+      st.name,
+      st.branch,
+      st.icon,
+      st.color,
+      st.streak,
+      st.totalXp,
+      st.weeklyXp,
+      st.arcadeXp
+    );
+  }
 
   // Upsert subjects so metadata stays fresh
   const upsertSubject = db.prepare(`
@@ -525,4 +584,233 @@ export function syncGuestProgress(userId = 'default', payload = {}) {
   }
 
   return getProgressSnapshot(userId);
+}
+
+export function getUserSettings(userId = 'default') {
+  const row = db
+    .prepare('SELECT * FROM user_settings WHERE user_id = ?')
+    .get(userId);
+
+  if (!row) {
+    return {
+      displayName: 'AKTU_Coder_101',
+      avatarIcon: 'Code2',
+      avatarColor: 'indigo',
+      branch: 'CSE',
+      darkMode: false,
+      soundEnabled: true,
+      defaultQuizMode: 'practice',
+      defaultTimerSeconds: 60
+    };
+  }
+
+  return {
+    displayName: row.display_name,
+    avatarIcon: row.avatar_icon,
+    avatarColor: row.avatar_color,
+    branch: row.branch,
+    darkMode: Boolean(row.dark_mode),
+    soundEnabled: Boolean(row.sound_enabled),
+    defaultQuizMode: row.default_quiz_mode === 'exam' ? 'exam' : 'practice',
+    defaultTimerSeconds: Number(row.default_timer_seconds) || 60
+  };
+}
+
+export function saveUserSettings(userId = 'default', patch = {}) {
+  const current = getUserSettings(userId);
+  const validBranches = ['CSE', 'CS-AI', 'IT', 'ECE'];
+  const validIcons = ['Code2', 'Cpu', 'Rocket', 'Sparkles', 'Terminal', 'Zap', 'Flame', 'Shield'];
+  const validColors = ['indigo', 'violet', 'emerald', 'cyan', 'amber', 'rose', 'teal'];
+  const validTimers = [30, 45, 60, 90];
+
+  const next = {
+    displayName:
+      patch.displayName !== undefined
+        ? String(patch.displayName).trim().slice(0, 32) || 'AKTU_Coder_101'
+        : current.displayName,
+    avatarIcon: validIcons.includes(patch.avatarIcon) ? patch.avatarIcon : current.avatarIcon,
+    avatarColor: validColors.includes(patch.avatarColor) ? patch.avatarColor : current.avatarColor,
+    branch: validBranches.includes(patch.branch) ? patch.branch : current.branch,
+    darkMode: patch.darkMode !== undefined ? Boolean(patch.darkMode) : current.darkMode,
+    soundEnabled:
+      patch.soundEnabled !== undefined ? Boolean(patch.soundEnabled) : current.soundEnabled,
+    defaultQuizMode:
+      patch.defaultQuizMode === 'exam' || patch.defaultQuizMode === 'practice'
+        ? patch.defaultQuizMode
+        : current.defaultQuizMode,
+    defaultTimerSeconds: validTimers.includes(Number(patch.defaultTimerSeconds))
+      ? Number(patch.defaultTimerSeconds)
+      : current.defaultTimerSeconds
+  };
+
+  db.prepare(`
+    INSERT INTO user_settings (
+      user_id, display_name, avatar_icon, avatar_color, branch,
+      dark_mode, sound_enabled, default_quiz_mode, default_timer_seconds, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'))
+    ON CONFLICT(user_id) DO UPDATE SET
+      display_name = excluded.display_name,
+      avatar_icon = excluded.avatar_icon,
+      avatar_color = excluded.avatar_color,
+      branch = excluded.branch,
+      dark_mode = excluded.dark_mode,
+      sound_enabled = excluded.sound_enabled,
+      default_quiz_mode = excluded.default_quiz_mode,
+      default_timer_seconds = excluded.default_timer_seconds,
+      updated_at = datetime('now', 'localtime')
+  `).run(
+    userId,
+    next.displayName,
+    next.avatarIcon,
+    next.avatarColor,
+    next.branch,
+    next.darkMode ? 1 : 0,
+    next.soundEnabled ? 1 : 0,
+    next.defaultQuizMode,
+    next.defaultTimerSeconds
+  );
+
+  // Also keep the user's leaderboard profile in sync if present
+  const existingLb = db
+    .prepare('SELECT user_id FROM leaderboard WHERE user_id = ?')
+    .get(userId);
+  if (existingLb) {
+    db.prepare(`
+      UPDATE leaderboard
+      SET display_name = ?, branch = ?, avatar_icon = ?, avatar_color = ?, updated_at = datetime('now', 'localtime')
+      WHERE user_id = ?
+    `).run(next.displayName, next.branch, next.avatarIcon, next.avatarColor, userId);
+  }
+
+  return next;
+}
+
+export function getUserXpSummary(userId = 'default') {
+  const row = db
+    .prepare('SELECT total_xp, weekly_xp, arcade_xp, streak FROM leaderboard WHERE user_id = ?')
+    .get(userId);
+
+  if (!row) {
+    return { totalXp: 0, weeklyXp: 0, arcadeXp: 0, streak: getStreak(userId).current };
+  }
+  return {
+    totalXp: row.total_xp || 0,
+    weeklyXp: row.weekly_xp || 0,
+    arcadeXp: row.arcade_xp || 0,
+    streak: Math.max(row.streak || 0, getStreak(userId).current)
+  };
+}
+
+export function awardLeaderboardXp({
+  userId = 'default',
+  xpDelta = 0,
+  source = 'quiz',
+  displayName,
+  branch,
+  avatarIcon,
+  avatarColor,
+  streak
+} = {}) {
+  const delta = Math.max(0, Math.min(2000, Math.round(Number(xpDelta) || 0)));
+  const settings = getUserSettings(userId);
+  const currentStreak =
+    streak !== undefined && Number.isFinite(Number(streak))
+      ? Number(streak)
+      : getStreak(userId).current;
+
+  const name = (displayName ? String(displayName).trim().slice(0, 32) : '') || settings.displayName;
+  const userBranch = branch || settings.branch;
+  const icon = avatarIcon || settings.avatarIcon;
+  const color = avatarColor || settings.avatarColor;
+  const arcadeAdd = source === 'arcade' ? delta : 0;
+
+  const existing = db
+    .prepare('SELECT * FROM leaderboard WHERE user_id = ?')
+    .get(userId);
+
+  if (!existing) {
+    db.prepare(`
+      INSERT INTO leaderboard (
+        user_id, display_name, branch, avatar_icon, avatar_color,
+        streak, total_xp, weekly_xp, arcade_xp, is_seed, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, datetime('now', 'localtime'))
+    `).run(userId, name, userBranch, icon, color, currentStreak, delta, delta, arcadeAdd);
+  } else {
+    db.prepare(`
+      UPDATE leaderboard
+      SET display_name = ?,
+          branch = ?,
+          avatar_icon = ?,
+          avatar_color = ?,
+          streak = ?,
+          total_xp = total_xp + ?,
+          weekly_xp = weekly_xp + ?,
+          arcade_xp = arcade_xp + ?,
+          updated_at = datetime('now', 'localtime')
+      WHERE user_id = ?
+    `).run(name, userBranch, icon, color, Math.max(existing.streak || 0, currentStreak), delta, delta, arcadeAdd, userId);
+  }
+
+  return getUserXpSummary(userId);
+}
+
+export function getLeaderboard(filter = 'all', currentUserId = 'default') {
+  // Ensure the current user appears on the board so their row is always visible
+  const hasUser = db
+    .prepare('SELECT user_id FROM leaderboard WHERE user_id = ?')
+    .get(currentUserId);
+  if (!hasUser && currentUserId === 'default') {
+    const settings = getUserSettings(currentUserId);
+    const streak = getStreak(currentUserId).current;
+    db.prepare(`
+      INSERT OR IGNORE INTO leaderboard (
+        user_id, display_name, branch, avatar_icon, avatar_color,
+        streak, total_xp, weekly_xp, arcade_xp, is_seed
+      ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 0)
+    `).run(currentUserId, settings.displayName, settings.branch, settings.avatarIcon, settings.avatarColor, streak);
+  }
+
+  const orderCol =
+    filter === 'week' ? 'weekly_xp' : filter === 'arcade' ? 'arcade_xp' : 'total_xp';
+
+  const rows = db
+    .prepare(`SELECT * FROM leaderboard ORDER BY ${orderCol} DESC, streak DESC, total_xp DESC`)
+    .all();
+
+  return rows.map((r, idx) => ({
+    rank: idx + 1,
+    userId: r.user_id,
+    displayName: r.display_name,
+    branch: r.branch,
+    avatarIcon: r.avatar_icon,
+    avatarColor: r.avatar_color,
+    streak: r.streak || 0,
+    totalXp: r.total_xp || 0,
+    weeklyXp: r.weekly_xp || 0,
+    arcadeXp: r.arcade_xp || 0,
+    score: r[orderCol] || 0,
+    isCurrentUser: r.user_id === currentUserId
+  }));
+}
+
+export function resetUserAllProgress(userId = 'default') {
+  db.exec('BEGIN');
+  try {
+    db.prepare('DELETE FROM user_progress WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM user_streaks WHERE user_id = ?').run(userId);
+    db.prepare('DELETE FROM attempts').run();
+    db.prepare(`
+      UPDATE leaderboard
+      SET total_xp = 0, weekly_xp = 0, arcade_xp = 0, streak = 0, updated_at = datetime('now', 'localtime')
+      WHERE user_id = ? AND is_seed = 0
+    `).run(userId);
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+  return {
+    progress: getProgressSnapshot(userId),
+    xp: getUserXpSummary(userId)
+  };
 }

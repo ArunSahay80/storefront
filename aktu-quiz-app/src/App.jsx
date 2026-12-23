@@ -1,8 +1,5 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
-  GraduationCap,
-  LayoutDashboard,
-  BarChart3,
   Sparkles,
   ArrowRight,
   LogOut,
@@ -20,6 +17,7 @@ import {
   Swords,
   CheckSquare
 } from 'lucide-react';
+import Navbar from './components/Navbar.jsx';
 import QuizCard from './components/QuizCard.jsx';
 import QuizConfigModal from './components/QuizConfigModal.jsx';
 import Timer from './components/Timer.jsx';
@@ -28,6 +26,9 @@ import ResultsScreen from './components/ResultsScreen.jsx';
 import AnalyticsDashboard from './components/AnalyticsDashboard.jsx';
 import ConfirmModal from './components/ConfirmModal.jsx';
 import QuizToolsDrawer from './components/QuizToolsDrawer.jsx';
+import MiniGames from './components/MiniGames.jsx';
+import Leaderboard from './components/Leaderboard.jsx';
+import Settings from './components/Settings.jsx';
 import {
   EMPTY_PROGRESS,
   loadLocalProgress,
@@ -36,6 +37,13 @@ import {
   toggleBookmarkLocally,
   bumpStreakLocally
 } from './utils/progressStorage.js';
+import {
+  EMPTY_XP,
+  loadLocalSettings,
+  saveLocalSettings,
+  loadLocalXp,
+  saveLocalXp
+} from './utils/profileStorage.js';
 
 const SECONDS_PER_QUESTION = 60;
 
@@ -45,13 +53,16 @@ function hasAnswerValue(val) {
 }
 
 export default function App() {
-  const [view, setView] = useState('dashboard'); // 'dashboard' | 'quiz' | 'results' | 'analytics'
+  const [view, setView] = useState('dashboard'); // 'dashboard' | 'arcade' | 'leaderboard' | 'settings' | 'quiz' | 'results' | 'analytics'
   const [subjects, setSubjects] = useState([]);
   const [totalQuestionBank, setTotalQuestionBank] = useState(120);
   const [summary, setSummary] = useState({ totalAttempts: 0, averageScore: 0, bestScore: 0 });
   const [analytics, setAnalytics] = useState(null);
   const [attempts, setAttempts] = useState([]);
   const [progress, setProgress] = useState(() => loadLocalProgress());
+  const [settings, setSettings] = useState(() => loadLocalSettings());
+  const [xp, setXp] = useState(() => loadLocalXp());
+  const [xpToast, setXpToast] = useState(null);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -110,10 +121,20 @@ export default function App() {
         setProgress(subjData.progress);
         saveLocalProgress(subjData.progress);
       }
+      if (subjData.xp) {
+        setXp(subjData.xp);
+        saveLocalXp(subjData.xp);
+      }
+      if (subjData.settings) {
+        setSettings(subjData.settings);
+        saveLocalSettings(subjData.settings);
+      }
     } catch (err) {
       setErrorMsg(err.message || 'Failed to load data from server.');
       // Keep localStorage progress intact as guest fallback
       setProgress(loadLocalProgress());
+      setXp(loadLocalXp());
+      setSettings(loadLocalSettings());
     } finally {
       setLoading(false);
     }
@@ -122,6 +143,124 @@ export default function App() {
   useEffect(() => {
     loadDashboardData();
   }, [loadDashboardData]);
+
+  // Apply Dark Mode class on <html>
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', Boolean(settings?.darkMode));
+  }, [settings?.darkMode]);
+
+  const showXpToast = useCallback((amount, label = 'XP Earned') => {
+    if (!amount || amount <= 0) return;
+    setXpToast({ amount, label, id: Date.now() });
+    setTimeout(() => {
+      setXpToast((curr) => (curr && Date.now() - curr.id >= 2600 ? null : curr));
+    }, 2800);
+  }, []);
+
+  const handleSaveSettings = useCallback(async (nextSettings) => {
+    setSettings(nextSettings);
+    saveLocalSettings(nextSettings);
+    try {
+      const res = await fetch('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(nextSettings)
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.settings) {
+          setSettings(data.settings);
+          saveLocalSettings(data.settings);
+        }
+        if (data.xp) {
+          setXp(data.xp);
+          saveLocalXp(data.xp);
+        }
+      }
+    } catch {
+      // Guest/offline fallback persists in localStorage
+    }
+  }, []);
+
+  const handleAwardXp = useCallback(
+    async (xpDelta, gameId = 'arcade') => {
+      const delta = Math.round(Number(xpDelta) || 0);
+      if (delta <= 0) return;
+
+      // Optimistic local update
+      setXp((prev) => {
+        const next = {
+          ...prev,
+          totalXp: (prev.totalXp || 0) + delta,
+          weeklyXp: (prev.weeklyXp || 0) + delta,
+          arcadeXp: (prev.arcadeXp || 0) + delta
+        };
+        saveLocalXp(next);
+        return next;
+      });
+      showXpToast(delta, `Arcade (${gameId})`);
+
+      try {
+        const res = await fetch('/api/leaderboard/score', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            xpDelta: delta,
+            source: 'arcade',
+            gameId,
+            displayName: settings.displayName,
+            branch: settings.branch,
+            avatarIcon: settings.avatarIcon,
+            avatarColor: settings.avatarColor,
+            streak: progress?.streak?.current || 0
+          })
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.xp) {
+            setXp(data.xp);
+            saveLocalXp(data.xp);
+          }
+        }
+      } catch {
+        // Offline fallback kept in localStorage
+      }
+    },
+    [settings, progress?.streak?.current, showXpToast]
+  );
+
+  const handleResetProgress = useCallback(async () => {
+    setProgress({ ...EMPTY_PROGRESS });
+    saveLocalProgress({ ...EMPTY_PROGRESS });
+    setXp({ ...EMPTY_XP });
+    saveLocalXp({ ...EMPTY_XP });
+    setAttempts([]);
+    try {
+      await fetch('/api/progress/reset', { method: 'POST' });
+      await loadDashboardData();
+    } catch {
+      // Offline fallback already cleared
+    }
+  }, [loadDashboardData]);
+
+  const handleExportStats = useCallback(() => {
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      app: 'AKTU PrepHub',
+      profile: settings,
+      xp,
+      progress,
+      summary,
+      attempts
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `aktu-prephub-stats-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }, [settings, xp, progress, summary, attempts]);
 
   // Detect 1v1 Challenge URL query parameters on mount
   useEffect(() => {
@@ -208,7 +347,8 @@ export default function App() {
   const launchChallenge = () => {
     if (!incomingChallenge?.questions?.length) return;
     const { meta, questions } = incomingChallenge;
-    const totalSec = questions.length * SECONDS_PER_QUESTION;
+    const perQ = Number(settings?.defaultTimerSeconds) || SECONDS_PER_QUESTION;
+    const totalSec = questions.length * perQ;
 
     resetScratchpad();
     setDrawerOpen(false);
@@ -286,7 +426,8 @@ export default function App() {
         }
       }
 
-      const totalSec = data.questions.length * SECONDS_PER_QUESTION;
+      const perQ = Number(settings?.defaultTimerSeconds) || SECONDS_PER_QUESTION;
+      const totalSec = data.questions.length * perQ;
 
       resetScratchpad();
       setDrawerOpen(false);
@@ -460,6 +601,13 @@ export default function App() {
           saveLocalProgress(saved.progress);
         } else {
           setProgress((prev) => bumpStreakLocally(prev));
+        }
+        if (saved.xp) {
+          setXp(saved.xp);
+          saveLocalXp(saved.xp);
+        }
+        if (saved.xpEarned > 0) {
+          showXpToast(saved.xpEarned, 'Quiz Completed');
         }
         await loadDashboardData();
       } catch {
@@ -643,56 +791,25 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
-      {/* Top Navbar */}
-      <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-xs">
-        <div className="mx-auto flex max-w-7xl items-center justify-between px-4 sm:px-6 lg:px-8 h-16">
-          <button
-            type="button"
-            onClick={() => requestNavigate('dashboard')}
-            className="flex items-center gap-3 text-left cursor-pointer"
-          >
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-xs">
-              <GraduationCap className="h-6 w-6" />
-            </div>
-            <div>
-              <div className="text-base font-bold text-slate-900 leading-tight">
-                AKTU PrepHub
-              </div>
-              <div className="text-xs font-medium text-slate-500">
-                B.Tech 1st Year CSE Quiz Portal
-              </div>
-            </div>
-          </button>
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col pb-20 md:pb-0 transition-colors">
+      {/* Responsive Top & Mobile Bottom Navigation Bar */}
+      <Navbar
+        view={view}
+        onNavigate={requestNavigate}
+        totalXp={xp?.totalXp || 0}
+        streak={streakCurrent}
+      />
 
-          <nav className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => requestNavigate('dashboard')}
-              className={`inline-flex items-center gap-2 rounded-xl px-3.5 py-2 text-sm font-semibold transition-colors cursor-pointer ${
-                view === 'dashboard'
-                  ? 'bg-indigo-50 text-indigo-700'
-                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-              }`}
-            >
-              <LayoutDashboard className="h-4 w-4" />
-              <span className="hidden sm:inline">Dashboard</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => requestNavigate('analytics')}
-              className={`inline-flex items-center gap-2 rounded-xl px-3.5 py-2 text-sm font-semibold transition-colors cursor-pointer ${
-                view === 'analytics'
-                  ? 'bg-indigo-50 text-indigo-700'
-                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-              }`}
-            >
-              <BarChart3 className="h-4 w-4" />
-              <span className="hidden sm:inline">Analytics</span>
-            </button>
-          </nav>
+      {/* Live XP Earned Toast */}
+      {xpToast && (
+        <div className="fixed bottom-20 md:bottom-6 right-4 sm:right-6 z-50 animate-arcade-pop rounded-2xl border border-amber-300 bg-gradient-to-r from-indigo-900 to-purple-900 px-4 py-3 text-white shadow-xl flex items-center gap-2.5">
+          <Sparkles className="h-5 w-5 text-amber-300 shrink-0" />
+          <div>
+            <div className="text-sm font-black text-amber-300">+{xpToast.amount} XP</div>
+            <div className="text-[11px] font-medium text-indigo-100">{xpToast.label}</div>
+          </div>
         </div>
-      </header>
+      )}
 
       {/* Main Content */}
       <main className="mx-auto w-full max-w-7xl flex-1 px-4 sm:px-6 lg:px-8 py-8">
@@ -1160,6 +1277,38 @@ export default function App() {
                 onInspectAttempt={handleInspectAttempt}
               />
             )}
+
+            {/* MINI-GAMES ARCADE VIEW */}
+            {view === 'arcade' && (
+              <MiniGames
+                xp={xp}
+                soundEnabled={Boolean(settings?.soundEnabled)}
+                onToggleSound={() =>
+                  handleSaveSettings({ ...settings, soundEnabled: !settings.soundEnabled })
+                }
+                onAwardXp={handleAwardXp}
+              />
+            )}
+
+            {/* LIVE LEADERBOARD VIEW */}
+            {view === 'leaderboard' && (
+              <Leaderboard
+                settings={settings}
+                xp={xp}
+                streak={streakCurrent}
+                onPlayArcade={() => requestNavigate('arcade')}
+              />
+            )}
+
+            {/* SETTINGS VIEW */}
+            {view === 'settings' && (
+              <Settings
+                settings={settings}
+                onSaveSettings={handleSaveSettings}
+                onResetProgress={handleResetProgress}
+                onExportStats={handleExportStats}
+              />
+            )}
           </>
         )}
       </main>
@@ -1180,6 +1329,8 @@ export default function App() {
         isOpen={Boolean(configTarget)}
         target={configTarget}
         totalQuestionBank={totalQuestionBank}
+        defaultQuizMode={settings?.defaultQuizMode || 'practice'}
+        defaultTimerSeconds={Number(settings?.defaultTimerSeconds) || SECONDS_PER_QUESTION}
         onClose={() => setConfigTarget(null)}
         onStart={startQuiz}
       />
